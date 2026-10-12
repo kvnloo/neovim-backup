@@ -8,6 +8,7 @@ local eq = t.eq
 local fn = n.fn
 local rmdir = n.rmdir
 local mkdir = t.mkdir
+local is_os = t.is_os
 
 describe(':file', function()
   local swapdir = vim.uv.cwd() .. '/Xtest-file_spec'
@@ -32,6 +33,11 @@ describe(':file', function()
     command('edit! ' .. testfile)
     -- Before #6487 this gave "E301: Oops, lost the swap file !!!" on Windows.
     command('file ' .. testfile_renamed)
-    eq(testfile_renamed .. '.swp', string.match(fn.execute('swapname'), '[^%%]+$'))
+    local path = fn.fnamemodify(testfile_renamed, ':p')
+    if is_os('win') or is_os('mac') then
+      path = path:lower()
+    end
+    local slug = vim.fs.slug(path, { maxlen = 64 })
+    eq(('%s.swp'):format(slug), fn.swapname('%'):match('[^/]+$'))
   end)
 end)
