@@ -1174,6 +1174,7 @@ struct window_S {
   bool w_topline_was_set;           // flag set to true when topline is set,
                                     // e.g. by winrestview()
   int w_topfill;                    // number of filler lines above w_topline
+  int w_topfill_mode;               // mode when scrolled into virtual lines, or zero
   int w_old_topfill;                // w_topfill at last redraw
   bool w_botfill;                   // true when filler lines are actually
                                     // below w_topline (at end of file)

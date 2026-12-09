@@ -43,6 +43,7 @@
 #include "nvim/option_vars.h"
 #include "nvim/plines.h"
 #include "nvim/pos_defs.h"
+#include "nvim/state.h"
 #include "nvim/strings.h"
 #include "nvim/types_defs.h"
 #include "nvim/vim_defs.h"
@@ -342,6 +343,17 @@ void update_topline(win_T *wp)
     return;
   }
 
+  // Redrawing can invalidate the topline when the bottom line changes.
+  // Keep an explicitly scrolled view, even with 'scrolloff', as long as
+  // the virtual lines are still there.
+  if (wp->w_topfill_mode) {
+    if (wp->w_topfill <= win_get_fill(wp, wp->w_topline)) {
+      set_topline_valid(wp);
+      return;
+    }
+    wp->w_topfill_mode = 0;
+  }
+
   bool check_botline = false;
   OptInt *so_ptr = wp->w_p_so >= 0 ? &wp->w_p_so : &p_so;
   OptInt save_so = *so_ptr;
@@ -361,6 +373,11 @@ void update_topline(win_T *wp)
       redraw_later(wp, UPD_NOT_VALID);
     }
     wp->w_topline = 1;
+    if (wp->w_topfill > 0 && !wp->w_p_diff) {
+      int fill = win_get_fill(wp, 1);
+      wp->w_topfill = MIN(wp->w_topfill, fill);
+      check_topfill(wp, false);
+    }
     wp->w_botline = 2;
     wp->w_skipcol = 0;
     wp->w_valid |= VALID_BOTLINE|VALID_BOTLINE_AP;
@@ -445,6 +462,16 @@ void update_topline(win_T *wp)
   // cases, but we don't want to spend (a lot of) time recomputing w_botline
   // for every small change.
   if (check_botline) {
+    // Once the cursor moves, make room for its line again. Do this after
+    // fixing w_topline, which may have been deleted.
+    if (wp->w_topfill > 0 && !wp->w_p_diff) {
+      int topfill = wp->w_topfill;
+      check_topfill(wp, false);
+      if (wp->w_topfill != topfill) {
+        invalidate_botline_win(wp);
+        wp->w_valid &= ~(VALID_WROW|VALID_CHEIGHT|VALID_CROW);
+      }
+    }
     if (!(wp->w_valid & VALID_BOTLINE_AP)) {
       validate_botline_win(wp);
     }
@@ -599,6 +626,13 @@ void set_topline_valid(win_T *wp)
 // Check if the cursor has moved.  Set the w_valid flag accordingly.
 void check_cursor_moved(win_T *wp)
 {
+  if (wp->w_topfill_mode
+      && (wp->w_topfill == 0 || wp->w_p_diff || wp->w_cursor.lnum != wp->w_topline
+          || !equalpos(wp->w_cursor, wp->w_valid_cursor)
+          || (wp == curwin && wp->w_topfill_mode != (get_real_state() & MAP_ALL_MODES)))) {
+    wp->w_topfill_mode = 0;
+    wp->w_valid &= ~(VALID_TOPLINE|VALID_WROW);
+  }
   if (wp == curwin) {
     conceal_check_visual();
   }
@@ -718,6 +752,7 @@ void restore_viewstate(win_T *wp, const viewstate_T *vs)
 /// Need to take care of w_botline separately!
 void changed_cline_bef_curs(win_T *wp)
 {
+  wp->w_topfill_mode = 0;
   wp->w_valid &= ~(VALID_WROW|VALID_WCOL|VALID_VIRTCOL|VALID_CROW
                    |VALID_CHEIGHT|VALID_TOPLINE);
 }
@@ -1063,6 +1098,11 @@ void curs_columns(win_T *wp, int may_scroll)
   // may be some filler lines above the window.
   if (wp->w_cursor.lnum == wp->w_topline) {
     wp->w_wrow += wp->w_topfill;
+    // Scrolling into virtual lines can put the cursor below the window,
+    // including on a wrapped row of a partially visible line.
+    if (wp->w_topfill_mode && wp->w_view_height > 0 && wp->w_wrow >= wp->w_view_height) {
+      wp->w_wrow = wp->w_view_height - 1;
+    }
   } else {
     wp->w_wrow += win_get_fill(wp, wp->w_cursor.lnum);
   }
@@ -1070,15 +1110,16 @@ void curs_columns(win_T *wp, int may_scroll)
   int plines = 0;
   int64_t so = get_scrolloff_value(wp);
   colnr_T prev_skipcol = wp->w_skipcol;
-  if ((wp->w_wrow >= wp->w_view_height
-       || ((prev_skipcol > 0
-            || wp->w_wrow + so >= wp->w_view_height)
-           && (plines = plines_win_nofill(wp, wp->w_cursor.lnum, false)) - 1
-           >= wp->w_view_height))
-      && wp->w_view_height != 0
+  if (wp->w_view_height != 0
       && wp->w_cursor.lnum == wp->w_topline
+      && !wp->w_topfill_mode
       && width2 > 0
-      && wp->w_view_width != 0) {
+      && wp->w_view_width != 0
+      && (wp->w_wrow >= wp->w_view_height
+          || ((prev_skipcol > 0
+               || wp->w_wrow + so >= wp->w_view_height)
+              && (plines = plines_win_nofill(wp, wp->w_cursor.lnum, false)) - 1
+              >= wp->w_view_height))) {
     // Cursor past end of screen.  Happens with a single line that does
     // not fit on screen.  Find a skipcol to show the text around the
     // cursor.  Avoid scrolling all the time. compute value of "extra":
@@ -1475,6 +1516,7 @@ void scroll_redraw(int up, linenr_T count)
   if (curwin->w_cursor.lnum != prev_lnum) {
     coladvance(curwin, curwin->w_curswant);
   }
+  preserve_topfill(curwin);
   redraw_later(curwin, UPD_VALID);
 }
 
@@ -1498,7 +1540,7 @@ bool scrolldown(win_T *wp, linenr_T line_count, int byfold)
   hasFolding(wp, wp->w_topline, &wp->w_topline, NULL);
   validate_cursor(wp);            // w_wrow needs to be valid
   for (int todo = line_count; todo > 0; todo--) {
-    bool can_fill = wp->w_topfill < wp->w_view_height - 1
+    bool can_fill = (!wp->w_p_diff || wp->w_topfill < wp->w_view_height - 1)
                     && wp->w_topfill < win_get_fill(wp, wp->w_topline);
     // break when at the very top
     if (wp->w_topline == 1 && !can_fill && (!do_sms || wp->w_skipcol < width1)) {
@@ -1554,11 +1596,14 @@ bool scrolldown(win_T *wp, linenr_T line_count, int byfold)
     invalidate_botline_win(wp);
   }
 
-  // Adjust for concealed lines above w_topline. Not while filler lines of
-  // w_topline are still hidden: they would all be displayed at once without
-  // being counted in "done", and the cursor would end up below the window.
+  // Moving onto a concealed line would display all the filler at once.
+  // Wait until it and the following line fit in the window.
   if (wp->w_topfill == win_get_fill(wp, wp->w_topline)) {
     while (wp->w_topline > 1 && decor_conceal_line(wp, wp->w_topline - 2, false)) {
+      if (wp->w_topfill > 0
+          && wp->w_topfill > wp->w_view_height - plines_win_nofill(wp, wp->w_topline, true)) {
+        break;
+      }
       wp->w_topline--;
       wp->w_topfill = 0;
       hasFolding(wp, wp->w_topline, &wp->w_topline, NULL);
@@ -1571,7 +1616,11 @@ bool scrolldown(win_T *wp, linenr_T line_count, int byfold)
   if (wp->w_cursor.lnum == wp->w_topline) {
     wp->w_cline_row = 0;
   }
-  check_topfill(wp, true);
+  if (wp->w_p_diff) {
+    check_topfill(wp, true);
+  } else {
+    win_check_anchored_floats(wp);
+  }
 
   // Compute the row number of the last row of the cursor line
   // and move the cursor onto the displayed part of the window.
@@ -1596,12 +1645,15 @@ bool scrolldown(win_T *wp, linenr_T line_count, int byfold)
       ~(VALID_WROW|VALID_WCOL|VALID_CHEIGHT|VALID_CROW|VALID_VIRTCOL);
     moved = true;
   }
+  wp->w_cursor.lnum = MAX(wp->w_cursor.lnum, wp->w_topline);
   if (moved) {
     // Move cursor to first line of closed fold.
     foldAdjustCursor(wp);
     coladvance(wp, wp->w_curswant);
+  } else if (wrow >= wp->w_view_height) {
+    // Filler lines pushed the cursor line below the window, see curs_columns().
+    wp->w_valid &= ~VALID_WROW;
   }
-  wp->w_cursor.lnum = MAX(wp->w_cursor.lnum, wp->w_topline);
 
   return moved;
 }
@@ -1675,7 +1727,7 @@ bool scrollup(win_T *wp, linenr_T line_count, bool byfold)
 
     // Don't leave w_topline on concealed lines when the next line doesn't fit
     // in the window below its filler lines: it couldn't be displayed. Move
-    // to that line so that check_topfill() keeps it in view.
+    // to that line instead.
     linenr_T lnum = wp->w_topline;
     while (lnum < wp->w_buffer->b_ml.ml_line_count && decor_conceal_line(wp, lnum - 1, false)) {
       hasFolding(wp, lnum, NULL, &lnum);
@@ -1701,7 +1753,11 @@ bool scrollup(win_T *wp, linenr_T line_count, bool byfold)
   wp->w_topline = MIN(wp->w_topline, wp->w_buffer->b_ml.ml_line_count);
   wp->w_botline = MIN(wp->w_botline, wp->w_buffer->b_ml.ml_line_count + 1);
 
-  check_topfill(wp, false);
+  if (wp->w_p_diff) {
+    check_topfill(wp, false);
+  } else {
+    win_check_anchored_floats(wp);
+  }
 
   // Make sure w_topline is at the first of a sequence of folded lines.
   hasFolding(wp, wp->w_topline, &wp->w_topline, NULL);
@@ -1794,6 +1850,24 @@ void adjust_skipcol(void)
     }
     redraw_later(curwin, UPD_NOT_VALID);
   }
+}
+
+/// Explicit scrolling and winrestview() may leave the cursor line partly
+/// or entirely below the window. Keep this view until the cursor moves,
+/// the line is edited or the mode changes.
+bool preserve_topfill(win_T *wp)
+{
+  if (wp->w_topfill > 0 && !wp->w_p_diff && wp->w_cursor.lnum == wp->w_topline) {
+    // A half-page cursor motion can set skipcol on a wrapped line. While
+    // virtual lines precede it, its first row must still be displayed.
+    reset_skipcol(wp);
+    // cursor_correct() may have moved to a shorter line.
+    check_cursor_col(wp);
+    check_cursor_moved(wp);
+    wp->w_topfill_mode = get_real_state() & MAP_ALL_MODES;
+    return true;
+  }
+  return false;
 }
 
 /// Don't end up with too many filler lines in the window.
@@ -2709,7 +2783,10 @@ int pagescroll(Direction dir, int count, bool half)
     }
   }
 
-  if (get_scrolloff_value(curwin) > 0) {
+  // Virtual lines count towards the half-page scroll but cannot hold the
+  // cursor. Keep the cursor motion inside the new viewport even with 'so'=0.
+  if (get_scrolloff_value(curwin) > 0
+      || (half && did_move && !curwin->w_p_diff && win_may_fill(curwin))) {
     cursor_correct(curwin);
   }
   // Move cursor to first line of closed fold.
@@ -2728,6 +2805,7 @@ int pagescroll(Direction dir, int count, bool half)
     nv_g_home_m_cmd(&ca);
   }
 
+  preserve_topfill(curwin);
   return did_move ? OK : FAIL;
 }
 
