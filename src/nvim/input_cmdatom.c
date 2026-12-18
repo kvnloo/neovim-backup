@@ -114,11 +114,13 @@ static struct {
   size_t done;       ///< Subatoms already-cascaded as spans; `atoms[done..]` is the pending tail.
 } vatom;
 
-/// Interactively typed keys of the executing command. Collected during a composite (its `lhs`
-/// suffix) and eval-read (the frame's payload slice, see atom_payload_start()).
+/// Input (incl. non-interactive) consumed by the executing command.
 static struct {
-  kvec_t(uint8_t) keys;
-  size_t map_start;  ///< This composite's slice: keys[map_start..kv_size(keys)), its lhs suffix.
+  kvec_t(uint8_t) lhs;      ///< Interactive keys, before mapping. Collected during a composite.
+  size_t map_start;         ///< This composite's slice: lhs[map_start..], its `CmdAtom.lhs` suffix.
+  kvec_t(uint8_t) payload;  ///< Input (incl. non-interactive) read by the cmd, after mapping:
+                            ///< getchar(), input(), prompt answers (":s///c"), continuation lines
+                            ///< (":if 1" … "endif"). Appended to `CmdAtom.keys`.
 } typed;
 
 static const char *const type_names[] = {
@@ -192,7 +194,8 @@ void atom_free_all(void)
   }
   atom_composite_abort();
   kv_destroy(composite.atoms);
-  kv_destroy(typed.keys);
+  kv_destroy(typed.lhs);
+  kv_destroy(typed.payload);
   atoms_free(&vatom.atoms);
   kv_destroy(vatom.atoms);
 }
@@ -235,7 +238,13 @@ CmdOrigin atom_origin(void)
 /// True if the buffer was edited. False if the buf disappeared.
 bool atom_origin_changed(CmdOrigin origin)
 {
-  return bufref_valid(&origin.buf) && buf_get_changedtick(origin.buf.br_buf) != origin.tick;
+  if (!bufref_valid(&origin.buf)) {
+    return false;
+  }
+  const buf_T *buf = origin.buf.br_buf;
+  const varnumber_T tick = buf_get_changedtick(buf);
+  // b:changedtick may be incremented in unchanged() (":w"), but that is not an edit.
+  return tick != origin.tick && (tick != origin.tick + 1 || buf->b_changed);
 }
 
 /// True if the cursor moved (in original buf). False if the win or buf disappeared.
@@ -578,8 +587,8 @@ static char *atom_composite_lhs(void)
 {
   StringBuilder keys = KV_INITIAL_VALUE;
   kv_concat(keys, composite.lhs);
-  kv_concat_len(keys, (char *)typed.keys.items + typed.map_start,
-                kv_size(typed.keys) - typed.map_start);
+  kv_concat_len(keys, (char *)typed.lhs.items + typed.map_start,
+                kv_size(typed.lhs) - typed.map_start);
   kv_push(keys, NUL);
   return keys.items;
 }
@@ -808,53 +817,61 @@ unsigned atom_key_class(int cmd, int arg, int arg2)
   }
 }
 
-/// Captures an accepted ":" or "<Cmd>" cmdline payload.
+/// Captures an accepted ":" or "<Cmd>" cmdline payload, and its continuation lines
+/// (":if 1 … endif") into the payload slice.
 void atom_cmdline_set(int firstc, const char *line, size_t len)
 {
-  // Not for nested cmdlines (":norm", macros), nor a prompt (input()) from a timer/RPC callback
-  // (no command executing).
-  if (cur_frame == NULL || !atom_is_user_cmd() || (firstc != ':' && firstc != K_COMMAND)) {
+  // Not for nested cmdlines (":norm", macros), nor with no command executing.
+  if (cur_frame == NULL || !atom_is_user_cmd()) {
     return;
   }
   CmdFrame *root = root_frame();
-  // The first accept is the payload, not a second one (":put ." => ":put _" translation).
   if (root->cmdline == NULL) {
-    root->cmdline = xmemdupz(line, len);
+    if (firstc == ':' || firstc == K_COMMAND) {
+      root->cmdline = xmemdupz(line, len);
+    }
+  } else if (firstc == ':' || firstc == NUL) {  // Not ":put ." => "<Cmd>put _" translation.
+    StringBuilder keys = KV_INITIAL_VALUE;
+    sb_add_lit(&keys, line, (int)len);
+    sb_add_char(&keys, NL);
+    atom_payload_start();
+    for (size_t i = 0; i < kv_size(keys); i++) {
+      atom_payload_add((uint8_t)kv_A(keys, i));
+    }
+    atom_payload_end();
+    kv_destroy(keys);
   }
 }
 
-/// True while collecting typed keys: during a composite (for `lhs`), or a CmdFrame's payload slice.
-static bool atom_typed_collecting(void)
-{
-  return atom_composite_active()
-         || (cur_frame != NULL && cur_frame->payload_start != SIZE_MAX);
-}
-
-/// Opens the CmdFrame's payload slice: keys from getchar()/input()/… append to `CmdAtom.keys`.
+/// Starts a read (getchar(), input(), …): until atom_payload_end(), the keys it reads append to
+/// the CmdFrame's payload slice, which goes to `CmdAtom.keys`.
 void atom_payload_start(void)
 {
   if (expr_map_lock == 0  // Do not append input read during expr EVALUATION.
-      && cur_frame != NULL && cur_frame->payload_start == SIZE_MAX && !mc_replaying()) {
-    cur_frame->payload_start = cur_frame->payload_end = kv_size(typed.keys);
+      && cur_frame != NULL && !mc_replaying()) {
+    if (cur_frame->payload_start == SIZE_MAX) {
+      cur_frame->payload_start = kv_size(typed.payload);
+    }
+    cur_frame->payload_end = SIZE_MAX;
   }
 }
 
-/// Closes (or extends) the payload slice.
+/// Ends the read started by atom_payload_start().
 void atom_payload_end(void)
 {
-  if (expr_map_lock == 0 && cur_frame != NULL && cur_frame->payload_start != SIZE_MAX
-      && !mc_replaying()) {
-    cur_frame->payload_end = kv_size(typed.keys);
+  if (cur_frame != NULL && cur_frame->payload_end == SIZE_MAX) {
+    cur_frame->payload_end = kv_size(typed.payload);
   }
 }
 
-/// Collects a byte replayed from redo (".") into the CmdFrame's payload slice.
+/// Collects a byte read by the CmdFrame's current read (atom_payload_start()).
 void atom_payload_add(uint8_t byte)
 {
-  if (mc_replaying() || cur_frame == NULL || cur_frame->payload_start == SIZE_MAX) {
+  if (mc_replaying() || cur_frame == NULL || cur_frame->payload_end != SIZE_MAX
+      || cmdline_star > 0) {  // Skip inputsecret().
     return;
   }
-  kv_push(typed.keys, byte);
+  kv_push(typed.payload, byte);
 }
 
 /// Appends the CmdFrame's payload slice to its redo (so dot-repeat "." does not re-prompt) and
@@ -867,7 +884,7 @@ void atom_payload_redo(void)
       || root_frame()->redo_frame != frame->id) {  // This frame's redobuf is not the atom.
     return;
   }
-  redo_append_str((char *)typed.keys.items + frame->payload_start,
+  redo_append_str((char *)typed.payload.items + frame->payload_start,
                   (ptrdiff_t)(frame->payload_end - frame->payload_start));
   frame->payload_start = SIZE_MAX;  // Close the payload slice.
 }
@@ -881,15 +898,15 @@ static void atom_payload_append(CmdAtom *atom, CmdFrame *frame)
   }
   size_t klen = strlen(atom->keys);
   atom->keys = xrealloc(atom->keys, klen + plen + 1);
-  memcpy(atom->keys + klen, typed.keys.items + frame->payload_start, plen);
+  memcpy(atom->keys + klen, typed.payload.items + frame->payload_start, plen);
   atom->keys[klen + plen] = NUL;
   frame->payload_start = SIZE_MAX;
 }
 
-/// Collects a typed key (gotchars()) into the stream.
+/// Collects a typed key (gotchars()) into the composite's `lhs` and the current read's payload.
 void atom_typed_add(const uint8_t *chars, size_t len)
 {
-  if (mc_replaying() || !atom_typed_collecting()
+  if (mc_replaying()
       // Skip inputsecret(), to avoid leaking a password e.g. if a plugin logs `CmdAtom.keys`.
       || cmdline_star > 0) {
     return;
@@ -899,7 +916,10 @@ void atom_typed_add(const uint8_t *chars, size_t len)
     return;  // Not user input: K_IGNORE from a mapping resolved during peek/K_EVENT/…
   }
   for (size_t i = 0; i < len; i++) {
-    kv_push(typed.keys, chars[i]);
+    atom_payload_add(chars[i]);
+  }
+  if (atom_composite_active()) {
+    kv_concat_len(typed.lhs, chars, len);
   }
 }
 
@@ -907,10 +927,15 @@ void atom_typed_add(const uint8_t *chars, size_t len)
 /// into typeahead and will be collected again (ungetchars()).
 void atom_typed_del(size_t len)
 {
-  if (mc_replaying() || !atom_typed_collecting()) {
+  if (mc_replaying()) {
     return;
   }
-  kv_size(typed.keys) -= MIN(len, kv_size(typed.keys));
+  if (atom_composite_active()) {
+    kv_size(typed.lhs) -= MIN(len, kv_size(typed.lhs));
+  }
+  if (cur_frame != NULL && cur_frame->payload_end == SIZE_MAX) {
+    kv_size(typed.payload) -= MIN(len, kv_size(typed.payload) - cur_frame->payload_start);
+  }
 }
 
 /// Indicates the running cmd already "applied" to all cursors. E.g.: undo, "g CTRL-A", "Q" itself.
@@ -996,7 +1021,7 @@ void atom_map_start(const char *lhs, size_t len, bool peeked)
     }
     // Mapping resolved from another's trailing prefix ("nmap x j," + "nnoremap ,w w"): end the
     // pending composite, so each `lhs` owns only the keys it produced.
-    typed.map_start = kv_size(typed.keys);
+    typed.map_start = kv_size(typed.lhs);
     atom_composite_end();
   }
   const char *op = get_vim_var_str(VV_OP);  // v:operator
@@ -1006,14 +1031,14 @@ void atom_map_start(const char *lhs, size_t len, bool peeked)
     char *full = concat_str(op, lhs);
     atom_composite_start(full, strlen(full));
     xfree(full);
-    typed.map_start = kv_size(typed.keys);
+    typed.map_start = kv_size(typed.lhs);
     return;
   }
   atom_composite_start(lhs, len);
   if (peeked && cur_frame != NULL) {
     composite.frame = cur_frame->id;
   }
-  typed.map_start = kv_size(typed.keys);
+  typed.map_start = kv_size(typed.lhs);
 }
 
 /// Discards the pending visual atom. Not a lifecycle end: also runs before a session starts, and
@@ -1112,9 +1137,9 @@ static void atom_visual_span_flush(void)
 /// Ends the pending visual atom, appends `suffix`, and stages it. Or discards if unreplayable.
 ///
 /// @param suffix  Owned.
-/// @param spec  The completing operator, or NULL.
+/// @param spec  The completing operator, or NULL (Ex/Lua cmd, or ESC).
 /// @param redoable  Prep redo. Unreplayable (or "gv") selection preps "1v" + op (fixed-size
-///                  visual-repeat).
+///                  visual-repeat). Without `spec`, only if the session edited.
 /// @return  True if the redo was prepped.
 static bool atom_visual_end_suffix(char *suffix, const CmdSpec *spec, bool redoable)
 {
@@ -1127,8 +1152,14 @@ static bool atom_visual_end_suffix(char *suffix, const CmdSpec *spec, bool redoa
   String v = replayable ? atoms_concat_keys(vatom.atoms, 0) : (String)STRING_INIT;
   // Redo: the collected keys, else "1v" fallback. The tail (reg/count/op) comes from the suffix:
   // prep/atom cannot diverge, and suffixes inexpressible as spec ("r<C-V><CR>") stay replayable.
-  const bool prepped = redoable && spec != NULL && suffix != NULL
-                       && (replayable || spec->op != NUL);
+  const bool user = atom_is_user_cmd() && atom_visual_typed();
+  if (spec == NULL) {
+    // Edited by Ex/Lua: redo is the emitted atom, so that "." repeats what cascades.
+    redoable = redoable && replayable && user && atom_origin_changed(origin)
+               && curbuf == origin.buf.br_buf && global_ops == cur_frame->global_ops;
+  }
+  const bool prepped = redoable && suffix != NULL
+                       && (replayable || (spec != NULL && spec->op != NUL));
 
   if (prepped) {
     const bool redo_keys = atom_visual_redoable();
@@ -1163,7 +1194,7 @@ static bool atom_visual_end_suffix(char *suffix, const CmdSpec *spec, bool redoa
     return prepped;
   }
 
-  if (!atom_is_user_cmd() || !atom_visual_typed()) {
+  if (!user) {
     // Internal input (":norm! vjd", fed keys): the redo prep above is the only effect; no emit.
     xfree(v.data);
     xfree(suffix);
@@ -1287,15 +1318,16 @@ void atom_capture_op(oparg_T *oap, cmdarg_T *cap, bool redo_yank)
       }
       redo_append_str(S_LEN(NL_STR));
     } else if (excmd) {
-      // do_cmdline() has stored the first typed line in "repeat_cmdline". When several lines are
-      // typed repeating won't be possible.
-      if (repeat_cmdline == NULL) {
+      // do_cmdline() has stored the first typed line in "repeat_cmdline", NULL if several lines
+      // were typed: then the captured cmdline, followed by its continuation lines (payload).
+      const char *line = repeat_cmdline != NULL ? repeat_cmdline : atom_cmd_text(cap);
+      if (line == NULL) {
         redo_new((CmdSpec){ 0 });
       } else {
         if (cap->cmdchar == ':') {
-          redo_append_lit(repeat_cmdline, -1);
+          redo_append_lit(line, -1);
         } else {
-          redo_append_spec(repeat_cmdline);
+          redo_append_spec(line);
         }
         redo_append_str(S_LEN(NL_STR));
         XFREE_CLEAR(repeat_cmdline);
@@ -1465,6 +1497,9 @@ void atom_cmd_start(CmdFrame *old, int cmdchar)
     .parent = cur_frame,
   };
   cur_frame = old;
+  if (old->parent == NULL) {
+    kv_size(typed.payload) = 0;  // No enclosing frame, thus no slice.
+  }
   if (old->parent == NULL && !composite.open) {
     composite.open = true;
     composite.origin = old->origin;
@@ -1474,7 +1509,7 @@ void atom_cmd_start(CmdFrame *old, int cmdchar)
   if (old->parent == NULL && !mc_replaying() && !composite.active && composite.lhs[0] != NUL) {
     if (!KeyTyped && consumers) {
       atom_composite_start(NULL, 0);
-      typed.map_start = kv_size(typed.keys);
+      typed.map_start = kv_size(typed.lhs);
       composite.follow = kNone;  // Sampled again later.
     } else {  // Not from the mapping (typed), or no consumers.
       composite.lhs[0] = NUL;
@@ -1483,7 +1518,7 @@ void atom_cmd_start(CmdFrame *old, int cmdchar)
   // A toplevel user command starts a new typed stream, unless a mapping slice is still open (its
   // composite spans commands). Not for a nested frame (":norm!", exec_stuffed()).
   if (old->parent == NULL && atom_is_user_cmd() && !atom_composite_active()) {
-    kv_size(typed.keys) = 0;
+    kv_size(typed.lhs) = 0;
     typed.map_start = 0;
   }
 }
@@ -1571,12 +1606,13 @@ static bool atom_capture_cmd(cmdarg_T *ca, CmdFrame *old)
       char *suffix = own.keys;
       own.keys = NULL;
       atom_free(&own);
-      atom_visual_end_suffix(suffix, NULL, false);
+      atom_visual_end_suffix(suffix, NULL, true);
     } else if (user && atom_visual_replayable() && kv_size(vatom.atoms) > 0) {
       // Cursor moved to selection-end after ESC/"v"-toggle. Even though this is technically
       // a "motion", it's more intuitive to always replay it? #41631
       char suffix[2] = { ESC, NUL };
-      atom_visual_end_suffix(xstrdup(suffix), NULL, false);
+      // Not the "1v" fallback: the edit is in the captured keys, ESC alone repeats nothing.
+      atom_visual_end_suffix(xstrdup(suffix), NULL, atom_visual_redoable());
     } else {
       atom_visual_end_suffix(NULL, NULL, false);  // Discards, or keeps for the user frame.
     }
@@ -1685,8 +1721,10 @@ static bool atom_capture_cmd(cmdarg_T *ca, CmdFrame *old)
   }
 
   if (vis && (curbuf != old->origin.buf.br_buf
+              // Global op while the session was pending (not "add cursors, then viw" in one cmd).
+              || (global_ops != old->global_ops && old->visual.active)
               || (atom_origin_changed(old->origin) && vatom.frame != old->id))) {
-    // Not replayable: edited during visual, and this frame pushed no subatom describing it.
+    // Not replayable: global op ("<Cmd>undo"), or an edit that no subatom of this frame describes.
     vatom.state |= kVatomVoid;
   }
   atom_visual_span_flush();

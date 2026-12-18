@@ -17,8 +17,8 @@ Single repeat						*single-repeat*
 .							*.* *dot-repeat*
 			Repeat last change, with count replaced with [count].
 			Also repeat a yank command, when the 'y' flag is
-			included in 'cpoptions'.  Does not repeat a
-			command-line command.
+			included in 'cpoptions'.  Does not repeat a cmdline
+			command, except from Visual mode |visual-repeat|.
 
 @:							*@:*
 			Repeat last command-line [count] times.
@@ -39,9 +39,10 @@ Repeating a Visual-mode command re-executes the captured keysequence,
 selection included.  See |visual-repeat|.
 
 						*redo-payload* *repeat-payload*
-If a command/mapping reads input (|getchar()|, |input()|) while it executes,
-that input is stored as part of the |dot-repeat| sequence. Such commands
-automatically work with "." without any special handling for dot-repeat.
+If a command/mapping reads input (|getchar()|, |input()|, |:s_c|, the lines of
+a typed |:if| block) while it executes, that input is stored as part of the
+|dot-repeat| sequence. Such commands automatically work with "." without any
+special handling for dot-repeat.
 
 But that also means, legacy plugins with clever workarounds to "cache" input
 or dynamically define a |:map-<expr>| for dot-repeat, will NOT work properly.

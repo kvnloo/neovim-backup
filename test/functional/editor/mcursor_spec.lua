@@ -2896,6 +2896,14 @@ describe('multicursor', function()
       feed('d')
       eq(28, fn.line('$')) -- Primary deleted 2 lines; no cascade.
       eq({ 'x3', 'x4' }, { fn.getline(1), fn.getline(2) })
+
+      -- Global op during the selection: not replayable, undoes once (not per-cursor).
+      clear_cursors()
+      command('xnoremap gu <Cmd>undo<CR>')
+      cursors({ 'a', 'b', 'c' }, '')
+      feed('A1<Esc>A2<Esc>A3<Esc>ggQjQj')
+      feed('viwgu<Esc>')
+      eq({ 'a12', 'b', 'c' }, get_lines())
     end)
   end)
 
@@ -3735,6 +3743,11 @@ describe('multicursor', function()
       feed('viwS"')
       -- Each cursor's own word is wrapped (per-cursor extents, like "viwd").
       eq({ '"foo" one', '"bar" two' }, get_lines())
+
+      -- "." repeats the whole sequence, not the last edit of its ":normal" children.
+      clear_cursors()
+      feed('gg$.')
+      eq({ '"foo" "one"', '"bar" two' }, get_lines())
     end)
 
     it('surround plugin (w/ getchar() payload) cascades; one u/CTRL-R reverts', function()
@@ -3854,6 +3867,20 @@ describe('multicursor', function()
       eq(2, ncursors()) -- 3 matches: primary + 2 multicursors
       feed('ciwWORD<Esc>') -- a typed edit cascades to the opfunc-placed cursors
       eq({ 'WORD a WORD', 'b WORD c' }, get_lines())
+
+      -- Mapping that places a cursor, then selects: the typed operator cascades.
+      n.exec_lua(function()
+        vim.keymap.set('n', 'gm', function()
+          local ns = vim.api.nvim_create_namespace('nvim.multicursor')
+          vim.api.nvim_buf_set_extmark(0, ns, 1, 0, {})
+          vim.cmd('normal! viw')
+        end)
+      end)
+      clear_cursors()
+      fn.setline(1, { 'foo a', 'foo b' })
+      api.nvim_win_set_cursor(0, { 1, 0 })
+      feed('gmd')
+      eq({ ' a', ' b' }, get_lines())
     end)
   end)
 

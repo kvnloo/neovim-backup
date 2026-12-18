@@ -38,8 +38,8 @@ struct CmdFrame {
   bool follow;          ///< Follow-mode: updated until cursor-move happens (sticky) in this frame.
   bool consumers;       ///< Capture is skipped if there are no consumers (for performance).
   Timestamp reg_ts;     ///< Max register timestamp (to detect a per-cursor register write).
-  size_t payload_start;  ///< Payload slice (SIZE_MAX: none): typed.keys[payload_start..payload_end)
-  size_t payload_end;
+  size_t payload_start;  ///< Payload slice (SIZE_MAX: none): typed.payload[start..end).
+  size_t payload_end;    ///< SIZE_MAX during a read (atom_payload_start()).
 
   //
   // Toplevel command state: root_frame() only.

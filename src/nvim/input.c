@@ -850,8 +850,9 @@ void stuffescaped(const char *arg, bool literally)
 ///
 /// @param old_redo  repeat the last-but-one change (i_CTRL-O ".": the insert
 ///                  session's own prep moved the last change to redobuff.old)
+/// @param[out] replayed  The composed redo, for redo_set() after the replay. Allocated if OK.
 /// @return  FAIL for failure, OK otherwise
-int start_redo(int count, bool old_redo)
+int start_redo(int count, bool old_redo, CmdSpec *replayed)
 {
   CmdSpec *rd = old_redo ? &redobuff.old : &redobuff.cur;
   if (rd->body.size == 0 && rd->regname == 0 && rd->count == 0) {
@@ -877,7 +878,20 @@ int start_redo(int count, bool old_redo)
   }
 
   add_buff(&readbuf2, rd->body.items, (ptrdiff_t)rd->body.size);
+  *replayed = spec;
+  kv_concat_len(replayed->body, rd->body.items, rd->body.size);
   return OK;
+}
+
+/// Sets the pending change (redo) to `spec`. Takes ownership of its body.
+void redo_set(CmdSpec spec)
+{
+  if (block_redo) {
+    kv_destroy(spec.body);
+    return;
+  }
+  kv_destroy(redobuff.cur.body);
+  redobuff.cur = spec;
 }
 
 /// Repeats the last insert (R, o, O, a, A, i or I command) by stuffing the redo body's inserted
@@ -2825,6 +2839,8 @@ static int vgetorpeek(bool advance)
               cmd_silent = (typebuf.tb_silent > 0);
               if (typebuf.tb_maplen > 0) {
                 KeyTyped = false;
+                // Capture a mapped (or register) byte as input-payload, if a read is open.
+                atom_payload_add((uint8_t)c);
               } else {
                 KeyTyped = true;
                 // write char to script file(s)

@@ -917,7 +917,7 @@ static uint8_t *command_line_enter(int firstc, int count, int indent, bool clear
       }
     }
 
-    if (!s->gotesc && ccline.level == 1) {
+    if (!s->gotesc && ccline.level == 1 && !s->state.prompt) {
       // An accepted toplevel cmdline is the executing command's payload (":cnext<CR>", "/pat<CR>").
       atom_cmdline_set(s->firstc, ccline.cmdbuff, (size_t)ccline.cmdlen);
     }
