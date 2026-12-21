@@ -1480,8 +1480,8 @@ void execute_menu(const exarg_T *eap, vimmenu_T *menu, int mode_idx)
       // don't need to do any guesswork to figure out what the selection
       // is. Just execute the visual binding for the menu.
       idx = MENU_INDEX_VISUAL;
-    } else if (((State & MODE_INSERT) || restart_edit) && current_sctx.sc_sid == 0) {
-      // Use the Insert mode entry when returning to Insert mode.
+    } else if ((State & MODE_INSERT) || (restart_edit && current_sctx.sc_sid == 0)) {
+      // Use the Insert mode entry when in or returning to Insert mode.
       idx = MENU_INDEX_INSERT;
     } else if (eap != NULL && eap->addr_count) {
       pos_T tpos;
@@ -1533,8 +1533,8 @@ void execute_menu(const exarg_T *eap, vimmenu_T *menu, int mode_idx)
   if (menu->strings[idx] != NULL && (menu->modes & (1 << idx))) {
     // When executing a script or function execute the commands right now.
     // Also for the window toolbar
-    // Otherwise put them in the typeahead buffer.
-    if (eap == NULL || current_sctx.sc_sid != 0) {
+    // Otherwise, or in Insert/Cmdline mode, put them in the typeahead buffer.
+    if (eap == NULL || (current_sctx.sc_sid != 0 && !(State & (MODE_INSERT | MODE_CMDLINE)))) {
       save_state_T save_state;
 
       ex_normal_busy++;

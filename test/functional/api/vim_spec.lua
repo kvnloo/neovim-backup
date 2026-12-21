@@ -139,8 +139,9 @@ describe('API', function()
 
     it(':verbose set {option}?', function()
       api.nvim_exec2('set nowrap', { output = false })
+      local chan = api.nvim_get_chan_info(0).id
       eq(
-        { output = 'nowrap\n\tLast set from anonymous :source line 1' },
+        { output = ('nowrap\n\tLast set from API client (channel id %d) line 1'):format(chan) },
         api.nvim_exec2('verbose set wrap?', { output = true })
       )
 

@@ -355,7 +355,7 @@ describe('undotree()', function()
     feed('ityped<Esc>')
     api.nvim_buf_set_lines(0, -1, -1, true, { 'rpc1' })
     exec_lua(function()
-      vim.cmd.normal('orpc2')
+      vim.cmd('normal orpc2') -- Calls nvim_exec2().
     end)
     eq({ {}, rpc, rpc }, sources())
     feed('uuu<C-r><C-r><C-r>')

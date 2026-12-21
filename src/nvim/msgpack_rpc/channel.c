@@ -395,7 +395,7 @@ static void request_event(void **argv)
   }
 
   const sctx_T save_current_sctx = current_sctx;
-  if (!remote_ui_attached(channel->id)) {  // UI is "the user", not a "client". E.g. nvim_paste().
+  if (kv_size(channel->rpc.call_stack) == 0) {  // Else it serves our rpcrequest(): runs as caller.
     api_set_sctx(channel->id);
   }
   Object result = handler.fn(channel->id, e->args, &e->used_mem, &error);

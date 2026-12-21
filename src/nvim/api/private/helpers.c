@@ -13,6 +13,7 @@
 #include "nvim/api/private/defs.h"
 #include "nvim/api/private/helpers.h"
 #include "nvim/api/private/validate.h"
+#include "nvim/api/ui.h"
 #include "nvim/ascii_defs.h"
 #include "nvim/buffer_defs.h"
 #include "nvim/eval/typval.h"
@@ -1116,7 +1117,7 @@ sctx_T api_set_sctx(uint64_t channel_id)
       if (!script_is_lua(current_sctx.sc_sid) && current_sctx.sc_sid != SID_API_CLIENT) {
         current_sctx.sc_sid = SID_LUA;
       }
-    } else {
+    } else if (!remote_ui_attached(channel_id)) {  // UI is "the user", not a "client".
       current_sctx.sc_sid = SID_API_CLIENT;
       current_sctx.sc_chan = channel_id;
     }

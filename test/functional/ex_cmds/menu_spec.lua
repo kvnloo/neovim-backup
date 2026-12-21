@@ -1,6 +1,5 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
-local Screen = require('test.functional.ui.screen')
 
 local describe, it, before_each = t.describe, t.it, t.before_each
 local clear, command = n.clear, n.command
@@ -11,8 +10,6 @@ local fn = n.fn
 describe(':emenu', function()
   before_each(function()
     clear()
-    -- Without a UI, :emenu runs raw (like script), ignoring Insert/Cmdline mode. #32622
-    Screen.new()
     command('nnoremenu Test.Test inormal<ESC>')
     command('inoremenu Test.Test insert')
     command('vnoremenu Test.Test x')
