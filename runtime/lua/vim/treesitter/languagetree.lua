@@ -70,7 +70,7 @@ local entire_document_range = {
 ---| 'on_child_added'
 ---| 'on_child_removed'
 
----@alias ParserThreadState { timeout: integer? }
+---@alias ParserThreadState { timeout: integer?, deadline: integer?, timed_out: boolean? }
 
 --- @type table<TSCallbackNameOn,TSCallbackName>
 local TSCallbackNames = {
@@ -567,7 +567,7 @@ function LanguageTree:_async_parse(range, on_parse)
   local source = self._source
   local ct = type(source) == 'number' and vim.b[source].changedtick or nil
   local total_parse_time = 0 ---@type number
-  local redrawtime = vim.o.redrawtime * 1000000
+  local redrawtime = vim.o.redrawtime > 0 and vim.o.redrawtime * 1e6 or nil
 
   local thread_state = {} ---@type ParserThreadState
 
@@ -585,18 +585,21 @@ function LanguageTree:_async_parse(range, on_parse)
       if buf.changedtick ~= ct then
         ct = buf.changedtick
         total_parse_time = 0
+        thread_state.timed_out = nil
         parse = coroutine.wrap(self._parse)
       end
     end
 
     thread_state.timeout = not vim.g._ts_force_sync_parsing and default_parse_timeout_ns or nil
+    local remaining = redrawtime and math.max(1, redrawtime - total_parse_time) or nil
+    thread_state.deadline = remaining and (hrtime() + remaining) or nil
     local parse_time, trees, finished = tcall(parse, self, range, thread_state)
     total_parse_time = total_parse_time + parse_time
 
     if finished then
       self:_run_async_callbacks(range, nil, trees)
       return trees
-    elseif total_parse_time > redrawtime then
+    elseif thread_state.timed_out or (redrawtime and total_parse_time > redrawtime) then
       self:_run_async_callbacks(range, 'TIMEOUT', nil)
       return nil
     else
@@ -693,6 +696,9 @@ function LanguageTree:_parse(range, thread_state)
     -- EmmyLua loses the truthiness narrowing in the compound condition above.
     ---@cast range -nil, -false
     local injections_by_lang = self:_get_injections(range, thread_state)
+    if not injections_by_lang then
+      return self._trees, false
+    end
     local time = tcall(self._add_injections, self, injections_by_lang)
     self:_subtract_time(thread_state, time)
   end
@@ -706,7 +712,10 @@ function LanguageTree:_parse(range, thread_state)
   })
 
   for _, child in pairs(self._children) do
-    child:_parse(range, thread_state)
+    local _, finished = child:_parse(range, thread_state)
+    if not finished then
+      return self._trees, false
+    end
   end
 
   return self._trees, true
@@ -1099,7 +1108,7 @@ end
 --- @private
 --- @param range Range|Range[]|true
 --- @param thread_state ParserThreadState
---- @return table<string, Range6[][]>
+--- @return table<string, Range6[][]>?
 --- @async
 function LanguageTree:_get_injections(range, thread_state)
   if not self._injection_query or #self._injection_query.captures == 0 then
@@ -1134,8 +1143,22 @@ function LanguageTree:_get_injections(range, thread_state)
 
     for _, r in ipairs(scan_region) do
       local start_line, _, end_line, _ = Range.unpack4(r)
+      local timeout ---@type number?
+      if thread_state.deadline then
+        local remaining_ns = thread_state.deadline - hrtime()
+        if remaining_ns <= 0 then
+          thread_state.timed_out = true
+          return nil
+        end
+        timeout = remaining_ns / 1e6
+      end
       for pattern, match, metadata in
-        self._injection_query:iter_matches(root_node, self._source, start_line, end_line + 1)
+        self._injection_query:iter_matches(root_node, self._source, start_line, end_line + 1, {
+          timeout = timeout,
+          on_timeout = function()
+            thread_state.timed_out = true
+          end,
+        })
       do
         local lang, combined, ranges = self:_get_injection(match, metadata)
         if lang then
@@ -1148,6 +1171,9 @@ function LanguageTree:_get_injections(range, thread_state)
         local current_time = hrtime()
         self:_subtract_time(thread_state, current_time - start)
         start = hrtime()
+      end
+      if thread_state.timed_out then
+        return nil
       end
     end
   end
