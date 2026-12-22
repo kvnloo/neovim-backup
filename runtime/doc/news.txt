@@ -135,7 +135,9 @@ TERMINAL
 
 TREESITTER
 
-• todo
+• Treesitter highlighting and injection queries now respect 'redrawtime'.
+• |Query:iter_captures()| and |Query:iter_matches()| accept `timeout` and
+  `on_timeout` options.
 
 TUI
 
