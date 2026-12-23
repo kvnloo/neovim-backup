@@ -1524,4 +1524,208 @@ describe('pty process teardown', function()
                                     |*4
     ]])
   end)
+
+  local function wait_notification(method, timeout_ms)
+    local deadline = vim.uv.hrtime() + timeout_ms * 1000000
+    while true do
+      local rem_ms = math.floor((deadline - vim.uv.hrtime()) / 1000000)
+      if rem_ms <= 0 then
+        return nil
+      end
+      local msg = next_msg(rem_ms)
+      if not msg then
+        return nil
+      end
+      if msg[1] == 'notification' and msg[2] == method then
+        return msg[3][1]
+      end
+    end
+  end
+
+  local function run_detached_pty_case(opts)
+    skip(is_os('win'), 'requires POSIX PTY behavior')
+    skip(fn.executable('python3') == 0, 'missing python3 command')
+
+    local pid_file = t.tmpname(false)
+    local done = false
+    finally(function()
+      local file = io.open(pid_file, 'r')
+      local child_pid = file and tonumber(file:read('*a'))
+      if file then
+        file:close()
+      end
+      if child_pid then
+        pcall(vim.uv.kill, child_pid, 9)
+      end
+      if not done then
+        local s = n.get_session()
+        if s then
+          s:close('kill', true)
+          n.set_session(nil)
+        end
+      end
+      os.remove(pid_file)
+    end)
+
+    local writer = t.dedent(([[
+      import os, signal, sys, time
+      r_fd, w_fd = os.pipe()
+      if os.fork() == 0:
+          os.close(r_fd)
+          signal.signal(signal.SIGHUP, signal.SIG_IGN)
+          signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+          os.setsid()
+          signal.alarm(10)
+          with open(sys.argv[1], 'w') as f:
+              f.write(str(os.getpid()))
+          os.write(1, b'START_MARKER\n')
+          os.write(w_fd, b'1')
+          os.close(w_fd)
+          while True:
+              try:
+                  os.write(1, b'foobar\n')
+                  time.sleep(0.0001)
+              except OSError:
+                  break
+          os._exit(0)
+      os.close(w_fd)
+      os.read(r_fd, 1)
+      os.close(r_fd)
+      time.sleep(0.01)
+      os._exit(%d)
+    ]]):format(opts.exit_code or 0))
+
+    exec_lua(
+      [[
+      local writer, pid_file, opts = ...
+      local chunks = {}
+      local eof_seen = false
+      local res = { events = {}, nonempty_chunks = 0, has_start_marker = false }
+      -- Keep main-loop poll intervals non-empty so a detached writer reliably outlasts empty gaps.
+      local tmr = assert(vim.uv.new_timer())
+      tmr:start(0, 1, function()
+        vim.uv.sleep(4)
+      end)
+      local job_opts = {
+        term = opts.term or nil,
+        pty = not opts.term or nil,
+        stdout_buffered = opts.buffered or nil,
+        on_exit = function(_, code)
+          res.has_start_marker = table.concat(chunks):find('^START_MARKER\r?\n') ~= nil
+          table.insert(res.events, 'exit:' .. code)
+          if not tmr:is_closing() then
+            tmr:stop()
+            tmr:close()
+          end
+          vim.schedule(function()
+            vim.rpcnotify(0, 'pty_done', res)
+          end)
+        end,
+      }
+      if not opts.term then
+        job_opts.on_stdout = function(_, data)
+          if opts.buffered then
+            table.insert(res.events, 'stdout')
+          elseif #data == 1 and data[1] == '' then
+            eof_seen = true
+            table.insert(res.events, 'eof')
+            return
+          else
+            if eof_seen then
+              table.insert(res.events, 'after_eof')
+            end
+            res.nonempty_chunks = res.nonempty_chunks + 1
+          end
+          table.insert(chunks, table.concat(data, '\n'))
+        end
+      end
+      vim.fn.jobstart({ 'python3', '-c', writer, pid_file }, job_opts)
+    ]],
+      writer,
+      pid_file,
+      opts
+    )
+
+    local res = wait_notification('pty_done', 1500)
+    ok(res ~= nil)
+    done = true
+    ok(vim.uv.fs_stat(pid_file) ~= nil)
+    return res
+  end
+
+  it('recovers automatically when detached writer outlives PTY child', function()
+    local res = run_detached_pty_case({ term = true, exit_code = 7 })
+    eq({ 'exit:7' }, res.events)
+    eq(42, eval('40 + 2'))
+  end)
+
+  it('delivers buffered stdout once before on_exit on detached PTY cutoff', function()
+    local res = run_detached_pty_case({ buffered = true, exit_code = 0 })
+    eq(true, res.has_start_marker)
+    eq({ 'stdout', 'exit:0' }, res.events)
+  end)
+
+  it('delivers standalone EOF once before on_exit for unbuffered stdout on cutoff', function()
+    local res = run_detached_pty_case({ buffered = false, exit_code = 0 })
+    ok(res.nonempty_chunks >= 1)
+    eq(true, res.has_start_marker)
+    eq({ 'eof', 'exit:0' }, res.events)
+  end)
+
+  it('preserves exact finite PTY output exceeding 1 MiB and final partial line', function()
+    skip(is_os('win'), 'requires POSIX PTY behavior')
+    skip(fn.executable('python3') == 0, 'missing python3 command')
+
+    local writer = t.dedent([[
+      import os, termios
+      # Avoid ONLCR translation (macOS XNU can emit \r\r\n on a full PTY).
+      attrs = termios.tcgetattr(1)
+      attrs[1] &= ~termios.ONLCR
+      termios.tcsetattr(1, termios.TCSANOW, attrs)
+      os.write(1, b'FIRST_LINE_MARKER\n')
+      body = b'X' * 450
+      for i in range(1, 2600):
+          os.write(1, f'{i:04d}:'.encode() + body + b'\n')
+      os.write(1, b'FINAL_PARTIAL_MARKER')
+    ]])
+    exec_lua(
+      [[
+      local writer = ...
+      local chunks, events = {}, {}
+      local eof_seen = false
+      vim.fn.jobstart({ 'python3', '-c', writer }, {
+        pty = true,
+        on_stdout = function(_, data)
+          if #data == 1 and data[1] == '' then
+            eof_seen = true
+            table.insert(events, 'eof')
+            return
+          end
+          if eof_seen then
+            table.insert(events, 'after_eof')
+          end
+          table.insert(chunks, table.concat(data, '\n'))
+        end,
+        on_exit = function(_, code)
+          local body = ('X'):rep(450)
+          local expected = { 'FIRST_LINE_MARKER\n' }
+          for i = 1, 2599 do
+            expected[i + 1] = ('%04d:%s\n'):format(i, body)
+          end
+          expected[2601] = 'FINAL_PARTIAL_MARKER'
+          table.insert(events, 'exit:' .. code)
+          vim.rpcnotify(0, 'finite_done', {
+            exact = table.concat(chunks) == table.concat(expected),
+            events = events,
+          })
+        end,
+      })
+    ]],
+      writer
+    )
+    local res = wait_notification('finite_done', 5000)
+    ok(res ~= nil)
+    eq(true, res.exact)
+    eq({ 'eof', 'exit:0' }, res.events)
+  end)
 end)

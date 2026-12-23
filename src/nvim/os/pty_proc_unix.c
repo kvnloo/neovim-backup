@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,9 +31,6 @@ int forkpty(int *, char *, const struct termios *, const struct winsize *);
 
 #ifdef __APPLE__
 # include <crt_externs.h>
-#endif
-#ifdef __linux__
-# include <poll.h>
 #endif
 
 #include "auto/config.h"
@@ -267,6 +265,20 @@ void pty_proc_flush_master(PtyProc *ptyproc)
     n = poll(&pollfd, 1, 0);
   } while (n < 0 && errno == EINTR);
 #endif
+}
+
+bool pty_proc_has_hangup(PtyProc *ptyproc)
+  FUNC_ATTR_NONNULL_ALL
+{
+  if (ptyproc->tty_fd < 0) {
+    return false;
+  }
+  struct pollfd pollfd = { .fd = ptyproc->tty_fd, .events = POLLIN };
+  int n = 0;
+  do {
+    n = poll(&pollfd, 1, 0);
+  } while (n < 0 && errno == EINTR);
+  return n > 0 && (pollfd.revents & POLLHUP) && !(pollfd.revents & POLLNVAL);
 }
 
 void pty_proc_close(PtyProc *ptyproc)
