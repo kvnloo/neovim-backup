@@ -140,6 +140,8 @@ TERMINAL
 TREESITTER
 
 • |Query:iter_matches()| supports specifying starting and ending columns.
+• |matchit| can find words with `match.scm` queries, which are included for C and
+  Lua. |matchit-queries|
 
 TUI
 
