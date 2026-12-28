@@ -125,6 +125,8 @@ PLUGINS
   plugin instead: >vim
     packadd matchit
 <
+• |package-termdebug| is now written in Lua. Disabled breakpoints are highlighted,
+  and |:ToggleBreak| no longer hangs if a breakpoint was deleted in gdb.
 
 LIFECYCLE
 
