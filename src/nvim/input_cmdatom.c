@@ -234,7 +234,8 @@ static const char *atom_cmd_text(const cmdarg_T *cap)
 CmdOrigin atom_origin(void)
 {
   CmdOrigin origin = { .win = curwin, .pos = curwin->w_cursor,
-                       .tick = buf_get_changedtick(curbuf), .maptick = maptick,
+                       .tick = buf_get_changedtick(curbuf), .undoseq = curbuf->b_u_seq_cur,
+                       .maptick = maptick,
                        .mcursor = mc_mark_at(curbuf, curwin->w_cursor, 0) };
   set_bufref(&origin.buf, curbuf);
   return origin;
@@ -1207,9 +1208,9 @@ static void atom_visual_span_flush(void)
 /// Ends the pending visual atom, appends `suffix`, and stages it. Or discards if unreplayable.
 ///
 /// @param suffix  Owned.
-/// @param spec  The completing operator, or NULL.
+/// @param spec  The completing operator, or NULL (Ex/Lua cmd, or ESC).
 /// @param redoable  Prep redo. Unreplayable (or "gv") selection preps "1v" + op (fixed-size
-///                  visual-repeat).
+///                  visual-repeat). Without `spec`, only if the session edited.
 /// @return  True if the redo was prepped.
 static bool atom_visual_end_suffix(char *suffix, const CmdSpec *spec, bool redoable)
 {
@@ -1222,8 +1223,15 @@ static bool atom_visual_end_suffix(char *suffix, const CmdSpec *spec, bool redoa
   String v = replayable ? atoms_concat_keys(vatom.atoms, 0) : (String)STRING_INIT;
   // Redo: the collected keys, else "1v" fallback. The tail (reg/count/op) comes from the suffix:
   // prep/atom cannot diverge, and suffixes inexpressible as spec ("r<C-V><CR>") stay replayable.
-  const bool prepped = redoable && spec != NULL && suffix != NULL
-                       && (replayable || spec->op != NUL);
+  const bool user = atom_is_user_cmd() && atom_visual_typed();
+  if (spec == NULL) {
+    // Edited by Ex/Lua: redo is the emitted atom, so that "." repeats what cascades.
+    // Decide "edited" by undo state, not b:changedtick (changes on ":write").
+    redoable = redoable && replayable && user && atom_origin_undoseq(origin) != origin.undoseq
+               && curbuf == origin.buf.br_buf && global_ops == cur_frame->global_ops;
+  }
+  const bool prepped = redoable && suffix != NULL
+                       && (replayable || (spec != NULL && spec->op != NUL));
 
   if (prepped) {
     const bool redo_keys = atom_visual_redoable();
@@ -1258,7 +1266,7 @@ static bool atom_visual_end_suffix(char *suffix, const CmdSpec *spec, bool redoa
     return prepped;
   }
 
-  if (!atom_is_user_cmd() || !atom_visual_typed()) {
+  if (!user) {
     // Internal input (":norm! vjd", fed keys): the redo prep above is the only effect; no emit.
     xfree(v.data);
     xfree(suffix);
@@ -1668,12 +1676,13 @@ static bool atom_capture_cmd(cmdarg_T *ca, CmdFrame *old)
       char *suffix = own.keys;
       own.keys = NULL;
       atom_free(&own);
-      atom_visual_end_suffix(suffix, NULL, false);
+      atom_visual_end_suffix(suffix, NULL, true);
     } else if (user && atom_visual_replayable() && kv_size(vatom.atoms) > 0) {
       // Cursor moved to selection-end after ESC/"v"-toggle. Even though this is technically
       // a "motion", it's more intuitive to always replay it? #41631
       char suffix[2] = { ESC, NUL };
-      atom_visual_end_suffix(xstrdup(suffix), NULL, false);
+      // Not the "1v" fallback: the edit is in the captured keys, ESC alone repeats nothing.
+      atom_visual_end_suffix(xstrdup(suffix), NULL, atom_visual_redoable());
     } else {
       atom_visual_end_suffix(NULL, NULL, false);  // Discards, or keeps for the user frame.
     }
@@ -1782,8 +1791,10 @@ static bool atom_capture_cmd(cmdarg_T *ca, CmdFrame *old)
   }
 
   if (vis && (curbuf != old->origin.buf.br_buf
+              // Global op while the session was pending (not "add cursors, then viw" in one cmd).
+              || (global_ops != old->global_ops && old->visual.active)
               || (atom_origin_changed(old->origin) && vatom.frame != old->id))) {
-    // Not replayable: edited during visual, and this frame pushed no subatom describing it.
+    // Not replayable: global op ("<Cmd>undo"), or an edit that no subatom of this frame describes.
     vatom.state |= kVatomVoid;
   }
   atom_visual_span_flush();
