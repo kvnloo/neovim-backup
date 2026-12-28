@@ -110,6 +110,9 @@ functions in eval.c:
   which must be set to 2 by the provider script to indicate that it is
   "enabled and working". Called by |has()| to check if features are available.
 
+This is only for the existing providers. New code should define a Lua function
+which users can replace instead, such as |vim.os.clipboard.set()|. #27119
+
 For example, the Python provider is implemented by the
 "autoload/provider/python.vim" script, which sets `g:loaded_python_provider`
 to 2 only if a valid external Python host is found.  Then `has("python")`
