@@ -1232,6 +1232,20 @@ Format description:
       have absolutely any type.  Special array syntax for register entries is
       not recognized here as well.
 
+							*{msgpack-value}*
+Values have this format:
+- Map: `{key1: value1, key2: value2}`.  Keys can be any value, for example
+  `{{1: 2}: 3, [4]: 5}`.  The order of keys is preserved.
+- Array: `[value1, value2]`.
+- String: `"abc"`.  Can contain "\0" (NUL byte), "\n" (line feed), "\\" and
+  "\"".  When writing, other escape sequences of |expr-quote| are also
+  recognized.
+- Extension type: `+(10)"abc"`, where 10 is the type (-128 to 127).
+- Number: `10`, `1.5`, `inf`, `-inf` or `nan`.  Large integers are hexadecimal.
+  When writing, a character such as `'/'` is replaced by its number.
+- Boolean: `TRUE` or `FALSE`.
+- Nil: `NIL`.
+
 
 RUST							*ft-rust*
 
